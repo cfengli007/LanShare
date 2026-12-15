@@ -27,12 +27,18 @@ internal sealed class UploadApiException : Exception
 
 internal sealed record UploadCreateFile(string Name, long Length, long? LastModified);
 
-internal sealed record UploadFileView(int Index, string Name, long Length, long Received);
-
 internal sealed record UploadSessionView(string UploadId, int ChunkSize, DateTimeOffset ExpiresAt,
     IReadOnlyList<UploadFileView> Files);
 
 internal sealed record UploadPutView(int Index, long Received, long Length, bool Complete);
+
+internal sealed record UploadFileView(int Index, string Name, long Length, long Received,
+    long ReceivedBytes, IReadOnlyList<int> Chunks);
+
+internal sealed record UploadChunkPutView(int Index, int Chunk, long Received, long ReceivedBytes,
+    long Length, bool Complete);
+
+internal sealed record UploadFileProgress(long LegacyLength, long ReceivedBytes, IReadOnlyList<int> Chunks, bool Complete);
 
 /// <summary>
 /// Resumable chunked upload sessions. Metadata lives in
@@ -237,6 +243,96 @@ internal sealed class UploadSessionService
         return new UploadPutView(index, received, file.Length, received >= file.Length);
     }
 
+    /// <summary>
+    /// 并行分片上传：把某个 8 MiB 对齐的分片写入独立文件，允许乱序、并发。
+    /// 与旧的顺序 AppendAsync 并存（旧接口保持原样，老页面/测试不受影响）。
+    /// 整个文件传输期间不持有会话锁，只在读取/校验 manifest 时短暂加锁，
+    /// 因此多个分片 PUT 可以真正并行落盘。CompleteAsync 会在合并前校验所有分片齐全。
+    /// </summary>
+    public async Task<UploadChunkPutView> WriteChunkAsync(string uploadId, string ownerId, int index, int chunkIndex,
+        long contentLength, Stream body, CancellationToken ct = default)
+    {
+        if (!RandomToken.IsValidId(uploadId))
+            throw new UploadApiException(404, "upload_not_found", "上传会话不存在或已过期。");
+
+        Session session;
+        UploadManifestFile file;
+        long expected;
+        using (var lease = await EnterAsync(uploadId, ct).ConfigureAwait(false))
+        {
+            var loaded = await ReadSessionLockedAsync(uploadId, ownerId, ct).ConfigureAwait(false);
+            if (loaded == null)
+                throw new UploadApiException(404, "upload_not_found", "上传会话不存在或已过期。");
+
+            file = loaded.Manifest.Files.FirstOrDefault(f => f.Index == index)
+                   ?? throw new UploadApiException(404, "upload_not_found", "上传会话中不存在该文件。");
+            var totalChunks = ChunkCount(file.Length);
+            if (chunkIndex < 0 || chunkIndex >= totalChunks)
+                throw new UploadApiException(400, "invalid_request", "分片序号超出文件范围。");
+
+            expected = ExpectedChunkLength(file.Length, chunkIndex);
+            if (contentLength != expected)
+                throw new UploadApiException(400, "invalid_request", $"分片大小不符：该分片应为 {expected} 字节。");
+            session = loaded;
+        }
+
+        var chunkPath = ChunkPath(session.Directory, index, chunkIndex);
+        if (GetRawPartLength(chunkPath) == expected)
+        {
+            var existing = GetFileProgress(session.Directory, file);
+            return new UploadChunkPutView(index, chunkIndex, existing.LegacyLength, existing.ReceivedBytes,
+                file.Length, existing.Complete);
+        }
+
+        Directory.CreateDirectory(ChunkDirectory(session.Directory, index));
+        var tempPath = chunkPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        long written = 0;
+        try
+        {
+            await using (var target = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                             81920, FileOptions.Asynchronous | FileOptions.SequentialScan))
+            {
+                var buffer = ArrayPool<byte>.Shared.Rent(81920);
+                try
+                {
+                    while (written < contentLength)
+                    {
+                        var want = (int)Math.Min(buffer.Length, contentLength - written);
+                        var read = await body.ReadAsync(buffer.AsMemory(0, want), ct).ConfigureAwait(false);
+                        if (read <= 0) break;
+                        await target.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                        written += read;
+                    }
+                    await target.FlushAsync(ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
+                }
+            }
+
+            if (written != contentLength)
+                throw new UploadApiException(400, "invalid_request", "分片数据不完整，请重试。");
+
+            File.Move(tempPath, chunkPath, overwrite: true);
+        }
+        catch (Exception ex) when (ex is not UploadApiException and not OperationCanceledException)
+        {
+            TryDeleteFile(tempPath);
+            _log.Warn($"写入上传分片失败（{uploadId}/{index}/{chunkIndex}）：{ex.Message}");
+            throw new UploadApiException(400, "invalid_request", "分片写入失败，请重试。");
+        }
+        catch
+        {
+            TryDeleteFile(tempPath);
+            throw;
+        }
+
+        var progress = GetFileProgress(session.Directory, file);
+        return new UploadChunkPutView(index, chunkIndex, progress.LegacyLength, progress.ReceivedBytes,
+            file.Length, progress.Complete);
+    }
+
     public async Task<ShareRecord> CompleteAsync(string uploadId, string ownerId, CancellationToken ct = default)
     {
         if (!RandomToken.IsValidId(uploadId))
@@ -253,6 +349,7 @@ internal sealed class UploadSessionService
         var incomplete = false;
         foreach (var file in manifest.Files)
         {
+            await AssemblePartFromChunksAsync(session, file, ct).ConfigureAwait(false);
             var raw = GetRawPartLength(PartPath(session.Directory, file.Index));
             if (raw > long.MaxValue - receivedBytes || file.Length > long.MaxValue - totalBytes)
                 throw new UploadApiException(400, "invalid_request", "上传会话的文件大小无效。");
@@ -483,12 +580,138 @@ internal sealed class UploadSessionService
 
     private static UploadSessionView BuildView(UploadManifest manifest, string directory)
     {
-        var files = manifest.Files.Select(file => new UploadFileView(
-            file.Index,
-            file.Name,
-            file.Length,
-            Math.Min(GetRawPartLength(PartPath(directory, file.Index)), file.Length))).ToList();
+        var files = manifest.Files.Select(file =>
+        {
+            var progress = GetFileProgress(directory, file);
+            return new UploadFileView(file.Index, file.Name, file.Length, progress.LegacyLength,
+                progress.ReceivedBytes, progress.Chunks);
+        }).ToList();
         return new UploadSessionView(manifest.UploadId, ChunkSize, manifest.ExpiresAt, files);
+    }
+
+    private static int ChunkCount(long length) => length <= 0 ? 0 : (int)((length + ChunkSize - 1) / ChunkSize);
+
+    private static long ExpectedChunkLength(long length, int chunkIndex)
+    {
+        var start = (long)chunkIndex * ChunkSize;
+        return start >= length ? 0 : Math.Min(ChunkSize, length - start);
+    }
+
+    private static string ChunkDirectory(string directory, int index)
+        => Path.Combine(directory, "chunks-" + index.ToString(CultureInfo.InvariantCulture));
+
+    private static string ChunkPath(string directory, int index, int chunkIndex)
+        => Path.Combine(ChunkDirectory(directory, index),
+            chunkIndex.ToString(CultureInfo.InvariantCulture) + ".part");
+
+    /// <summary>
+    /// 计算某文件的真实进度：单个 chunk 文件（乱序并行）或旧式 .part 前缀（顺序）都认。
+    /// LegacyLength 保持旧字段 received 的语义（.part 连续前缀长度），不破坏老页面。
+    /// </summary>
+    private static UploadFileProgress GetFileProgress(string directory, UploadManifestFile file)
+    {
+        var partLen = Math.Min(GetRawPartLength(PartPath(directory, file.Index)), file.Length);
+        var totalChunks = ChunkCount(file.Length);
+        var chunks = new List<int>();
+        long receivedBytes = 0;
+        for (var i = 0; i < totalChunks; i++)
+        {
+            var expected = ExpectedChunkLength(file.Length, i);
+            if (expected <= 0) continue;
+            var chunkLen = GetRawPartLength(ChunkPath(directory, file.Index, i));
+            var coveredByLegacy = partLen >= (long)i * ChunkSize + expected;
+            if (coveredByLegacy || chunkLen == expected)
+            {
+                chunks.Add(i);
+                receivedBytes += expected;
+            }
+        }
+        return new UploadFileProgress(partLen, receivedBytes, chunks, receivedBytes >= file.Length);
+    }
+
+    /// <summary>
+    /// CompleteAsync 前调用：把并行 chunk 文件按顺序合并成一个完整的 .part。
+    /// 只有所有分片齐全才合并；缺分片时保留现状，让 CompleteAsync 照常报 upload_incomplete。
+    /// </summary>
+    private async Task AssemblePartFromChunksAsync(Session session, UploadManifestFile file,
+        CancellationToken ct)
+    {
+        var partPath = PartPath(session.Directory, file.Index);
+        var partLen = GetRawPartLength(partPath);
+        if (partLen == file.Length) return;
+
+        var progress = GetFileProgress(session.Directory, file);
+        if (!progress.Complete) return;
+
+        var totalChunks = ChunkCount(file.Length);
+        var tempPath = partPath + "." + Guid.NewGuid().ToString("N") + ".assembled";
+        try
+        {
+            await using (var output = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                             1 << 20, FileOptions.Asynchronous | FileOptions.SequentialScan))
+            {
+                FileStream? legacy = partLen > 0
+                    ? new FileStream(partPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20,
+                        FileOptions.Asynchronous | FileOptions.SequentialScan)
+                    : null;
+                var buffer = ArrayPool<byte>.Shared.Rent(1 << 20);
+                try
+                {
+                    for (var i = 0; i < totalChunks; i++)
+                    {
+                        var expected = ExpectedChunkLength(file.Length, i);
+                        var chunkPath = ChunkPath(session.Directory, file.Index, i);
+                        if (GetRawPartLength(chunkPath) == expected)
+                        {
+                            await using var source = new FileStream(chunkPath, FileMode.Open, FileAccess.Read,
+                                FileShare.Read, 1 << 20, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                            await CopyExactlyAsync(source, output, expected, buffer, ct).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            if (legacy == null)
+                                throw new IOException("缺少可用的顺序分片数据。");
+                            legacy.Seek((long)i * ChunkSize, SeekOrigin.Begin);
+                            await CopyExactlyAsync(legacy, output, expected, buffer, ct).ConfigureAwait(false);
+                        }
+                    }
+                    await output.FlushAsync(ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
+                    legacy?.Dispose();
+                }
+            }
+
+            File.Move(tempPath, partPath, overwrite: true);
+            TryDeleteDirectory(ChunkDirectory(session.Directory, file.Index));
+        }
+        catch
+        {
+            TryDeleteFile(tempPath);
+            throw;
+        }
+    }
+
+    private static async Task CopyExactlyAsync(Stream source, Stream destination, long count, byte[] buffer,
+        CancellationToken ct)
+    {
+        var remaining = count;
+        while (remaining > 0)
+        {
+            var want = (int)Math.Min(buffer.Length, remaining);
+            var read = await source.ReadAsync(buffer.AsMemory(0, want), ct).ConfigureAwait(false);
+            if (read <= 0) throw new IOException("分片数据不完整。");
+            await destination.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+            remaining -= read;
+        }
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try { if (File.Exists(path)) File.Delete(path); }
+        catch { /* best effort */ }
     }
 
     private string GetUploadsRoot()

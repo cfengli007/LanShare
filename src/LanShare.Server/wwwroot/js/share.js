@@ -12,13 +12,24 @@
   var parseTimestamp = UI.parseTimestamp;
   var fileVisual = UI.fileVisual;
 
+  /* 多连接下载：单条 TCP 流在弱路由/单核转发下只有单核性能，多连接才能打满带宽。 */
+  var DOWNLOAD_CONCURRENCY = 6;
+  var DOWNLOAD_SEGMENT_BYTES = 8 * 1024 * 1024;
+  var MULTI_DOWNLOAD_MIN_BYTES = 8 * 1024 * 1024;
+  /* 无 File System Access API（非 HTTPS 局域网 / 非 Chromium）时，内存拼装的上限。 */
+  var MULTI_DOWNLOAD_BLOB_LIMIT = 256 * 1024 * 1024;
+
   var state = {
     id: '',
     share: null,
     timer: null,
     expiredHandled: false,
     config: null,
-    copyUrl: ''
+    copyUrl: '',
+    downloading: false,
+    downloadController: null,
+    downloadLabelHtml: '',
+    multiHintShown: false
   };
 
   function parseShareId() {
@@ -258,14 +269,290 @@
     UI.showToast('warning', '分享已过期', '链接已失效，下载已停止');
   }
 
+  /* ================= 多连接下载 ================= */
+
+  function fallbackToNormalDownload(url, name) {
+    var link = document.createElement('a');
+    link.href = url;
+    if (name) link.download = name;
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  }
+
+  function suggestedDownloadName(share) {
+    if (share && share.isPackaged) {
+      var base = String(share.displayName || 'LanShare').replace(/[\\/:*?"<>|]/g, '_');
+      return base + '.7z';
+    }
+    var files = share && Array.isArray(share.files) ? share.files : [];
+    if (files.length && files[0].name) return String(files[0].name).replace(/[\\/:*?"<>|]/g, '_');
+    return 'download';
+  }
+
+  function fileNameFromContentDisposition(value) {
+    if (!value) return '';
+    var star = /filename\*\s*=\s*([^;]+)/i.exec(value);
+    if (star) {
+      var raw = star[1].trim().replace(/^UTF-8''/i, '');
+      try { return decodeURIComponent(raw.replace(/^"|"$/g, '')); } catch (error) { return raw; }
+    }
+    var plain = /filename\s*=\s*"?([^";]+)"?/i.exec(value);
+    return plain ? plain[1] : '';
+  }
+
+  async function headDownload(url, signal) {
+    var response = await fetch(url, {
+      method: 'HEAD',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      signal: signal
+    });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    var total = Number(response.headers.get('Content-Length'));
+    var ranges = (response.headers.get('Accept-Ranges') || '').toLowerCase().indexOf('bytes') >= 0;
+    if (!isFinite(total) || total <= 0 || !ranges) throw new Error('服务器未提供分段下载支持');
+    return { total: total, name: fileNameFromContentDisposition(response.headers.get('Content-Disposition')) };
+  }
+
+  /*
+   * 并发 Range 下载的调度器：多个 fetch 并行取 8 MiB 分段，写入严格按顺序进行。
+   * 乱序到达的分段暂存在内存里（上限约为 并发数 x 8 MiB），不会把整个文件读进内存。
+   */
+  async function runParallelRangeDownload(url, total, signal, onProgress, writeOrdered) {
+    var segmentCount = Math.ceil(total / DOWNLOAD_SEGMENT_BYTES);
+    var concurrency = Math.min(DOWNLOAD_CONCURRENCY, segmentCount);
+    var pending = new Map();
+    var waiters = [];
+    var nextFetch = 0;
+    var nextWrite = 0;
+    var received = 0;
+    var failure = null;
+    var startedAt = window.performance && performance.now ? performance.now() : Date.now();
+
+    function wakeAll() {
+      var list = waiters;
+      waiters = [];
+      list.forEach(function (fn) { fn(); });
+    }
+    function waitWake() {
+      return new Promise(function (resolve) { waiters.push(resolve); });
+    }
+    function throwIfStopped() {
+      if (signal && signal.aborted) {
+        var abortError = new Error('下载已取消');
+        abortError.name = 'AbortError';
+        throw abortError;
+      }
+      if (failure) throw failure;
+    }
+
+    async function fetchOne(index) {
+      var start = index * DOWNLOAD_SEGMENT_BYTES;
+      var end = Math.min(total - 1, start + DOWNLOAD_SEGMENT_BYTES - 1);
+      var attempt = 0;
+      while (true) {
+        throwIfStopped();
+        try {
+          var response = await fetch(url, {
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: { Range: 'bytes=' + start + '-' + end },
+            signal: signal
+          });
+          if (response.status !== 206) throw new Error('服务器不支持分段下载（HTTP ' + response.status + '）');
+          var buffer = await response.arrayBuffer();
+          if (buffer.byteLength !== end - start + 1) throw new Error('分段数据不完整');
+          return buffer;
+        } catch (error) {
+          if (signal && signal.aborted) throw error;
+          if (failure) throw failure;
+          attempt += 1;
+          if (attempt > 3) throw error;
+          await new Promise(function (resolve) { window.setTimeout(resolve, 400 * attempt); });
+        }
+      }
+    }
+
+    async function fetchLoop() {
+      while (true) {
+        if (failure || (signal && signal.aborted)) return;
+        if (nextFetch >= segmentCount) return;
+        if (nextFetch - nextWrite >= concurrency) {
+          await waitWake();
+          continue;
+        }
+        var index = nextFetch;
+        nextFetch += 1;
+        try {
+          var buffer = await fetchOne(index);
+          pending.set(index, buffer);
+          wakeAll();
+        } catch (error) {
+          failure = error;
+          wakeAll();
+          return;
+        }
+      }
+    }
+
+    async function writeLoop() {
+      while (nextWrite < segmentCount) {
+        throwIfStopped();
+        if (!pending.has(nextWrite)) {
+          await waitWake();
+          continue;
+        }
+        var buffer = pending.get(nextWrite);
+        pending.delete(nextWrite);
+        await writeOrdered(new Uint8Array(buffer), nextWrite);
+        received += buffer.byteLength;
+        nextWrite += 1;
+        var now = window.performance && performance.now ? performance.now() : Date.now();
+        if (onProgress) onProgress(received, total, received / Math.max(0.001, (now - startedAt) / 1000));
+        wakeAll();
+      }
+      throwIfStopped();
+    }
+
+    var loops = [writeLoop()];
+    for (var i = 0; i < concurrency; i += 1) loops.push(fetchLoop());
+    await Promise.all(loops);
+  }
+
+  async function downloadWithFileSystem(url, total, handle, signal, onProgress) {
+    var writable = await handle.createWritable();
+    var closed = false;
+    try {
+      await runParallelRangeDownload(url, total, signal, onProgress, async function (bytes) {
+        await writable.write(bytes);
+      });
+      await writable.close();
+      closed = true;
+    } catch (error) {
+      if (!closed) { try { await writable.abort(); } catch (e) { /* ignore */ } }
+      throw error;
+    }
+  }
+
+  async function downloadToBlob(url, total, signal, onProgress) {
+    var parts = [];
+    await runParallelRangeDownload(url, total, signal, onProgress, async function (bytes) {
+      parts.push(bytes);
+    });
+    return new Blob(parts, { type: 'application/octet-stream' });
+  }
+
+  async function startAcceleratedDownload(btn, share) {
+    if (state.downloading) return;
+    var url = share.downloadUrl || ('/d/' + encodeURIComponent(share.id));
+    var name = suggestedDownloadName(share);
+    var probeController = new AbortController();
+    var head;
+    try {
+      head = await headDownload(url, probeController.signal);
+    } catch (error) {
+      fallbackToNormalDownload(url, name);
+      return;
+    }
+    if (head.name) name = head.name;
+    if (head.total < MULTI_DOWNLOAD_MIN_BYTES) {
+      fallbackToNormalDownload(url, name);
+      return;
+    }
+
+    state.downloading = true;
+    state.downloadController = new AbortController();
+    var signal = state.downloadController.signal;
+    var originalLabel = btn.innerHTML;
+
+    function showProgress(done, total, speed) {
+      var percent = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 100;
+      btn.innerHTML = '<i class="bi bi-download"></i> 下载中 ' + percent + '%' +
+        (speed > 0 ? ' · ' + formatBytes(speed) + '/s' : '');
+    }
+    function restore() {
+      if (!document.body.contains(btn)) return;
+      btn.innerHTML = originalLabel;
+      btn.classList.remove('disabled');
+      btn.setAttribute('aria-disabled', 'false');
+    }
+    btn.classList.add('disabled');
+    btn.setAttribute('aria-disabled', 'true');
+    showProgress(0, head.total, 0);
+
+    try {
+      if (typeof window.showSaveFilePicker === 'function') {
+        var handle = null;
+        try {
+          handle = await window.showSaveFilePicker({ suggestedName: name });
+        } catch (pickerError) {
+          if (pickerError && pickerError.name === 'AbortError') {
+            UI.showToast('info', '已取消下载', '未选择保存位置');
+            return;
+          }
+          /* 例如用户激活已过期 / 浏览器禁止：退回内存拼装或普通下载 */
+          handle = null;
+        }
+        if (handle) {
+          await downloadWithFileSystem(url, head.total, handle, signal, showProgress);
+          UI.showToast('success', '下载完成', '文件已保存到所选位置');
+          return;
+        }
+      }
+
+      if (head.total <= MULTI_DOWNLOAD_BLOB_LIMIT) {
+        showProgress(0, head.total, 0);
+        var blob = await downloadToBlob(url, head.total, signal, showProgress);
+        var blobUrl = URL.createObjectURL(blob);
+        fallbackToNormalDownload(blobUrl, name);
+        window.setTimeout(function () { URL.revokeObjectURL(blobUrl); }, 60000);
+        UI.showToast('success', '下载完成', '浏览器正在保存文件');
+        return;
+      }
+
+      if (!state.multiHintShown) {
+        state.multiHintShown = true;
+        UI.showToast('info', '当前环境无法内置多线程下载',
+          '浏览器在 HTTP 下不允许直接写入本地文件，已改用单线程下载；也可以用 IDM / aria2 等多线程下载工具');
+      }
+      fallbackToNormalDownload(url, name);
+    } catch (error) {
+      if (error && error.name === 'AbortError') {
+        UI.showToast('warning', '已取消下载', '未完成的数据已丢弃');
+      } else {
+        UI.showToast('error', '下载失败', (error && error.message) || '请重试');
+      }
+    } finally {
+      state.downloading = false;
+      state.downloadController = null;
+      restore();
+    }
+  }
+
   function bindEvents() {
     $('#retryBtn').addEventListener('click', function () {
       window.location.reload();
     });
     $('#downloadBtn').addEventListener('click', function (event) {
-      if (event.currentTarget.classList.contains('disabled') || !event.currentTarget.getAttribute('href')) {
+      var btn = event.currentTarget;
+      if (btn.classList.contains('disabled') || !btn.getAttribute('href')) {
         event.preventDefault();
+        return;
       }
+      if (state.downloading) {
+        event.preventDefault();
+        return;
+      }
+      var share = state.share;
+      var expires = share ? parseTimestamp(share.expiresAt) : null;
+      var invalid = !share || share.isRevoked || share.isExpired ||
+        (expires !== null && expires <= Date.now());
+      if (invalid || share.burnAfterDownload) return; /* 阅后即焚必须单请求完整下载，否则不会触发销毁 */
+      if (typeof window.fetch !== 'function' || typeof window.AbortController !== 'function') return;
+      event.preventDefault();
+      startAcceleratedDownload(btn, share);
     });
     window.addEventListener('pagehide', function () {
       if (state.timer) {

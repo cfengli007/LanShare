@@ -20,6 +20,8 @@
   var CHUNK_FALLBACK_BYTES = 8 * 1024 * 1024;
   var MAX_CHUNK_RETRIES = 3;
   var RETRY_DELAYS = [500, 1000, 2000];
+  /* 并行分片上传的并发连接数：路由器单核转发时单流打不满带宽。 */
+  var UPLOAD_CONCURRENCY = 6;
 
   var DEFAULT_CONFIG = {
     maxUploadBytes: 2147483648,
@@ -330,7 +332,8 @@
     (session.files || []).forEach(function (file) {
       var length = Math.max(0, Number(file.length) || 0);
       total += length;
-      loaded += Math.max(0, Math.min(length, Number(file.received) || 0));
+      var progressBytes = file.receivedBytes !== undefined ? file.receivedBytes : file.received;
+      loaded += Math.max(0, Math.min(length, Number(progressBytes) || 0));
     });
     var percent = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 100;
     return { loaded: loaded, total: total, percent: percent, complete: loaded >= total };
@@ -471,11 +474,33 @@
       var length = Math.max(0, Number(item && item.length) || 0);
       var received = Number(item && item.received);
       if (!isFinite(received) || received < 0) received = 0;
+      var rawChunks = Array.isArray(item && item.chunks) ? item.chunks : [];
+      var chunks = [];
+      var seenChunks = {};
+      rawChunks.forEach(function (value) {
+        var c = Number(value);
+        if (isFinite(c) && c >= 0 && Math.floor(c) === c && !seenChunks[c]) {
+          seenChunks[c] = true;
+          chunks.push(c);
+        }
+      });
+      chunks.sort(function (a, b) { return a - b; });
+      var receivedBytes = Number(item && item.receivedBytes);
+      if (!isFinite(receivedBytes) || receivedBytes < 0) {
+        receivedBytes = 0;
+        for (var ci = 0; ci < chunks.length; ci += 1) {
+          var chunkStart = chunks[ci] * chunkSize;
+          if (chunkStart < length) receivedBytes += Math.min(chunkSize, length - chunkStart);
+        }
+        if (!chunks.length) receivedBytes = Math.min(received, length);
+      }
       return {
         index: index,
         name: String(item && item.name ? item.name : ''),
         length: length,
-        received: Math.min(received, length)
+        received: Math.min(received, length),
+        receivedBytes: Math.min(receivedBytes, length),
+        chunks: chunks
       };
     }).sort(function (a, b) { return a.index - b.index; });
     if (!files.length) {
@@ -665,11 +690,101 @@
     }
   }
 
+  async function putChunkPart(session, fileMeta, chunkIndex, blob, signal) {
+    var url = '/api/uploads/' + encodeURIComponent(session.uploadId) + '/' +
+      encodeURIComponent(String(fileMeta.index)) + '/chunks/' + encodeURIComponent(String(chunkIndex));
+    var response;
+    try {
+      response = await fetch(url, {
+        method: 'PUT',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          Accept: 'application/json'
+        },
+        body: blob,
+        signal: signal
+      });
+    } catch (error) {
+      if (error && error.name === 'AbortError') throw error;
+      throw new UI.ApiError('网络连接中断', 0, 'network');
+    }
+    var text = '';
+    try {
+      text = await response.text();
+    } catch (error) {
+      text = '';
+    }
+    var data = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch (error) {
+        data = null;
+      }
+    }
+    if (!response.ok) {
+      var message = data && (data.error || data.message) ? (data.error || data.message) : UI.statusMessage(response.status);
+      var apiError = new UI.ApiError(message, response.status, data && data.code);
+      if (data && data.receivedBytes !== undefined && data.receivedBytes !== null) {
+        apiError.receivedBytes = Number(data.receivedBytes);
+      }
+      if (data && data.received !== undefined && data.received !== null) {
+        apiError.received = Number(data.received);
+      }
+      throw apiError;
+    }
+    if (!data || data.receivedBytes === undefined || data.receivedBytes === null) {
+      throw new UI.ApiError('服务器返回的分片响应无效', 0, 'bad_response');
+    }
+    return data;
+  }
+
+  async function uploadChunkPartWithRetry(session, fileMeta, localFile, chunkIndex, signal, startedAt) {
+    var offset = chunkIndex * session.chunkSize;
+    var end = Math.min(offset + session.chunkSize, fileMeta.length);
+    var blob = localFile.slice(offset, end);
+    var retries = 0;
+    while (true) {
+      if (signal && signal.aborted) throw createAbortError();
+      try {
+        var result = await putChunkPart(session, fileMeta, chunkIndex, blob, signal);
+        var receivedBytes = Number(result.receivedBytes);
+        if (!isFinite(receivedBytes) || receivedBytes < 0 || receivedBytes > fileMeta.length) {
+          throw new UI.ApiError('服务器返回的分片进度无效', 0, 'bad_response');
+        }
+        fileMeta.receivedBytes = Math.max(fileMeta.receivedBytes || 0, receivedBytes);
+        var chunkAt = window.performance && performance.now ? performance.now() : Date.now();
+        updateUploadProgress(session, fileMeta, chunkAt - startedAt);
+        return;
+      } catch (error) {
+        if (error && error.name === 'AbortError') throw error;
+        if (error && error.status === 404) throw error;
+        if (error && error.status >= 400 && error.status < 500 &&
+            error.status !== 408 && error.status !== 425 && error.status !== 429 && error.status !== 409) {
+          throw error;
+        }
+        if (retries >= MAX_CHUNK_RETRIES) {
+          var interrupted = new UI.ApiError('网络不稳定，上传已中断', 0, 'interrupted');
+          interrupted.interrupted = true;
+          interrupted.cause = error;
+          throw interrupted;
+        }
+        await wait(RETRY_DELAYS[retries] || 2000, signal);
+        retries += 1;
+      }
+    }
+  }
+
   async function uploadSessionChunks(session, localFiles, signal) {
     var startedAt = window.performance && performance.now ? performance.now() : Date.now();
+    var tasks = [];
     for (var i = 0; i < session.files.length; i += 1) {
       var fileMeta = session.files[i];
-      if (fileMeta.received >= fileMeta.length) continue;
+      if (!Array.isArray(fileMeta.chunks)) fileMeta.chunks = [];
+      if (!isFinite(Number(fileMeta.receivedBytes))) fileMeta.receivedBytes = Number(fileMeta.received) || 0;
+      if (fileMeta.receivedBytes >= fileMeta.length) continue;
       var localFile = localFiles[fileMeta.index];
       if (!localFile) {
         throw new UI.ApiError('缺少文件「' + fileMeta.name + '」，请重新选择原文件', 0, 'file_missing');
@@ -677,12 +792,32 @@
       if (localFile.size !== fileMeta.length) {
         throw new UI.ApiError('文件「' + fileMeta.name + '」大小与上次不一致，无法继续', 0, 'file_changed');
       }
-      while (fileMeta.received < fileMeta.length) {
-        var now = window.performance && performance.now ? performance.now() : Date.now();
-        updateUploadProgress(session, fileMeta, now - startedAt);
-        await uploadChunkWithRetry(session, fileMeta, localFile, signal, startedAt);
+      var done = {};
+      fileMeta.chunks.forEach(function (c) { done[c] = true; });
+      var totalChunks = Math.ceil(fileMeta.length / session.chunkSize);
+      for (var c = 0; c < totalChunks; c += 1) {
+        if (done[c]) continue;
+        tasks.push({ fileMeta: fileMeta, localFile: localFile, chunkIndex: c });
       }
     }
+
+    var next = 0;
+    async function worker() {
+      while (true) {
+        if (signal && signal.aborted) throw createAbortError();
+        var index = next;
+        next += 1;
+        if (index >= tasks.length) return;
+        var task = tasks[index];
+        await uploadChunkPartWithRetry(session, task.fileMeta, task.localFile, task.chunkIndex, signal, startedAt);
+      }
+    }
+
+    var workers = [];
+    var workerCount = Math.min(UPLOAD_CONCURRENCY, tasks.length);
+    for (var w = 0; w < workerCount; w += 1) workers.push(worker());
+    await Promise.all(workers);
+
     var finishedAt = window.performance && performance.now ? performance.now() : Date.now();
     updateUploadProgress(session, null, finishedAt - startedAt);
   }

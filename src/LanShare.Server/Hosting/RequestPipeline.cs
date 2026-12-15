@@ -222,6 +222,13 @@ internal sealed class RequestPipeline
                 return;
             }
 
+            if (segments.Length == 6 && segments[4].Equals("chunks", StringComparison.OrdinalIgnoreCase))
+            {
+                await HandleUploadChunkPartAsync(context, segments[2], segments[3], segments[5], method, ct)
+                    .ConfigureAwait(false);
+                return;
+            }
+
             if (segments.Length == 4)
             {
                 await HandleUploadChunkAsync(context, segments[2], segments[3], method, ct).ConfigureAwait(false);
@@ -380,6 +387,51 @@ internal sealed class RequestPipeline
         }, ct).ConfigureAwait(false);
     }
 
+    private async Task HandleUploadChunkPartAsync(HttpContext context, string uploadId, string rawIndex,
+        string rawChunk, string method, CancellationToken ct)
+    {
+        if (!HttpMethods.IsPut(method))
+        {
+            await MethodNotAllowedAsync(context, "PUT").ConfigureAwait(false);
+            return;
+        }
+
+        var owner = JsonHttp.EnsureOwnerCookie(context);
+        if (!int.TryParse(rawIndex, NumberStyles.None, CultureInfo.InvariantCulture, out var index) || index < 0)
+            throw new UploadApiException(StatusCodes.Status400BadRequest, "invalid_request", "文件序号无效。");
+        if (!int.TryParse(rawChunk, NumberStyles.None, CultureInfo.InvariantCulture, out var chunkIndex) ||
+            chunkIndex < 0)
+            throw new UploadApiException(StatusCodes.Status400BadRequest, "invalid_request", "分片序号无效。");
+
+        if (context.Request.ContentLength is not long contentLength || contentLength <= 0)
+            throw new UploadApiException(StatusCodes.Status400BadRequest, "invalid_request",
+                "请求必须包含 Content-Length，且分片大小必须大于 0。");
+        if (contentLength > UploadSessionService.ChunkSize)
+            throw new UploadApiException(StatusCodes.Status400BadRequest, "invalid_request",
+                $"单个分片不能超过 {UploadSessionService.ChunkSize} 字节。");
+
+        if (!string.IsNullOrWhiteSpace(context.Request.ContentType) &&
+            (!MediaTypeHeaderValue.TryParse(context.Request.ContentType, out var mediaType) ||
+             !mediaType.MediaType.Equals("application/octet-stream", StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new UploadApiException(StatusCodes.Status400BadRequest, "invalid_request",
+                "请求格式无效：分片必须使用 application/octet-stream。");
+        }
+
+        var result = await _uploads.WriteChunkAsync(uploadId, owner, index, chunkIndex, contentLength,
+            context.Request.Body, ct).ConfigureAwait(false);
+
+        await JsonHttp.WriteAsync(context, StatusCodes.Status200OK, new
+        {
+            index = result.Index,
+            chunk = result.Chunk,
+            received = result.Received,
+            receivedBytes = result.ReceivedBytes,
+            length = result.Length,
+            complete = result.Complete
+        }, ct).ConfigureAwait(false);
+    }
+
     private async Task HandleUploadCompleteAsync(HttpContext context, string uploadId, string method,
         CancellationToken ct)
     {
@@ -406,7 +458,9 @@ internal sealed class RequestPipeline
             index = f.Index,
             name = f.Name,
             length = f.Length,
-            received = f.Received
+            received = f.Received,
+            receivedBytes = f.ReceivedBytes,
+            chunks = f.Chunks
         }).ToList()
     };
 
